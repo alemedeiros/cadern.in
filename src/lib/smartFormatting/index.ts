@@ -11,9 +11,16 @@ import type {
 } from "./types";
 import { searchSheetSizes, spacingsFor, type ParseSvg, type SheetSpacing } from "./sheetSizes";
 import { fits, staffMm, type SizingResult } from "./sizing";
-import { SHEET_UNITS, SIZING_CONSTANTS, type SizingConstants } from "./sizingConstants";
+import {
+  DEFAULT_MIN_STAFF_SPACE_MM,
+  DEFAULT_TARGET_PAGES,
+  SHEET_UNITS,
+  SIZING_CONSTANTS,
+  type SizingConstants,
+  type TargetPages,
+} from "./sizingConstants";
 import { COLLISION_CONSTANTS, type CollisionConstants } from "./collisionConstants";
-import { resolveWithEscalation, shiftedGeometry, unresolvedOf } from "./collisions";
+import { resolveCollisions, resolveWithEscalation, shiftedGeometry, unresolvedOf } from "./collisions";
 import { pageGeometry, trimOf, type Box } from "./geometry";
 import { markingMoves, pageMarkings } from "./pageMoves";
 
@@ -32,9 +39,10 @@ export function partResult(
   ordinal: number, sizes: SizingResult<SheetSpacing>, given: SheetSpacing,
   /** What crosses each side once the collision search moved the markings (default: the sizing's). */
   trim: Readonly<Record<TrimSide, number>> = sizes.trim,
+  maxPages = 1,
 ): SmartFormattingPartResult {
   const warnings: SmartFormattingReason[] = [];
-  if (sizes.pages > 1) {warnings.push({ kind: "overflow", pages: sizes.pages });}
+  if (sizes.pages > maxPages) {warnings.push({ kind: "overflow", pages: sizes.pages });}
   const sides = SIDES.filter((side) => trim[side] > 0);
   if (sides.length) {warnings.push({ kind: "trimmed", sides });}
   if (sizes.reducedFromMm !== undefined) {
@@ -112,12 +120,29 @@ const rect = ({ x, y, w, h }: Box): PageRect => ({ x, y, w, h });
  */
 async function resolvePart(
   session: ScoreSession, part: Part, profile: FormattingProfile, sizes: SizingResult<SheetSpacing>, given: SheetSpacing,
-  { signal, useProfile: applyProfile, parse = parseSvg }: { signal: AbortSignal; useProfile: (profile: FormattingProfile) => void; parse?: ParseSvg },
+  {
+    signal,
+    useProfile: applyProfile,
+    parse = parseSvg,
+    minStaffSpaceMm = DEFAULT_MIN_STAFF_SPACE_MM,
+    targetPages = DEFAULT_TARGET_PAGES,
+  }: {
+    signal: AbortSignal;
+    useProfile: (profile: FormattingProfile) => void;
+    parse?: ParseSvg;
+    minStaffSpaceMm?: number;
+    targetPages?: TargetPages;
+  },
 ): Promise<{ result: SmartFormattingPartResult; profile: FormattingProfile } | null> {
+  const maxPages = targetPages === "auto" ? Infinity : targetPages;
   const first = { staffSpaceMm: sizes.staffSpaceMm, fingeringScale: sizes.fingeringScale };
   const layouts = new Map<LayoutSizes, { geometry: ReturnType<typeof pageGeometry>; pageCount: number }>();
+  const escalationSizing = {
+    ...SIZING_CONSTANTS,
+    staffMinMm: Math.max(SIZING_CONSTANTS.staffMinMm, minStaffSpaceMm),
+  };
   const { attempt } = await resolveWithEscalation<LayoutSizes>({
-    sizes: escalationSizes(first),
+    sizes: escalationSizes(first, escalationSizing),
     signal,
     layout: async (candidate) => {
       const { staffSpaceMm, fingeringScale } = candidate;
@@ -129,7 +154,7 @@ async function resolvePart(
       if (candidate !== first) {
         const trim = trimOf(geometry);
         const sidesMovable = [...trim.elements.left, ...trim.elements.right].every((box) => box.movable);
-        if (!fits({ pages: measure.pageCount, trim, sidesMovable, fingered: measure.fingered })) {return null;}
+        if (!fits({ pages: measure.pageCount, trim, sidesMovable, fingered: measure.fingered }, maxPages)) {return null;}
       }
       layouts.set(candidate, { geometry, pageCount: measure.pageCount });
       return geometry;
@@ -139,7 +164,7 @@ async function resolvePart(
   const measured = layouts.get(attempt.sizes)!;
   const kept: SizingResult<SheetSpacing> = { ...sizes, ...attempt.sizes, pages: measured.pageCount };
   const { resolution } = attempt;
-  const base = partResult(part.ordinal, kept, given);
+  const base = partResult(part.ordinal, kept, given, sizes.trim, maxPages);
   // The upload-ready page at the sizes kept: the page the moves apply to (as renderForUpload draws it).
   const drawnWith = withPartFormatting(profile, part, base.formatting);
   signal.throwIfAborted();
@@ -148,30 +173,44 @@ async function resolvePart(
   // Abort between calls so an in-flight render does not tear down the upload's score session.
   const { revision, pageCount } = await session.getPages(view);
   signal.throwIfAborted();
-  if (pageCount !== measured.pageCount) {return { result: partResult(part.ordinal, { ...kept, pages: pageCount }, given), profile: drawnWith };}
-  const page = await session.renderPage(view, 1, { expectedRevision: revision });
-  signal.throwIfAborted();
-  const markings = pageMarkings(parse(page.svg));
-  const { moves, unmatched } = markingMoves(markings, resolution.shifts);
-  const missing = new Set(unmatched);
-  const applied = resolution.shifts.filter((shift) => !missing.has(shift));
-  const finalGeometry = unmatched.length
-    ? shiftedGeometry(measured.geometry, new Map(applied.map((shift) => [shift.box, shift])))
-    : resolution.geometry;
-  const unresolved: UnresolvedCollision[] = [
-    ...unresolvedOf(finalGeometry).map(({ box, with: other, reason }) => ({
-      page: 1,
-      targets: [box, ...(other?.movable ? [other] : [])].flatMap(markings.targetsOf),
-      box: rect(box),
-      classes: [box.class, ...(other ? [other.class] : [])],
-      reason,
-    })),
-    ...unmatched.map(({ box }) => ({
-      page: 1, targets: [], box: rect(box), classes: [box.class], reason: "unmatched" as const,
-    })),
-  ];
-  const pages: SmartFormattingPage[] = [{ page: 1, svg: page.svg, moves }];
-  const final = partResult(part.ordinal, kept, given, trimOf(finalGeometry));
+  if (pageCount !== measured.pageCount) {
+    return { result: partResult(part.ordinal, { ...kept, pages: pageCount }, given, sizes.trim, maxPages), profile: drawnWith };
+  }
+  const pagesToResolve = targetPages === 1 ? 1 : pageCount;
+  const pages: SmartFormattingPage[] = [];
+  const unresolved: UnresolvedCollision[] = [];
+  let firstPageGeometry = resolution.geometry;
+
+  for (let pageNumber = 1; pageNumber <= pagesToResolve; pageNumber++) {
+    const page = await session.renderPage(view, pageNumber, { expectedRevision: revision });
+    signal.throwIfAborted();
+    const markings = pageMarkings(parse(page.svg));
+    const pageBaseGeometry = pageNumber === 1
+      ? measured.geometry
+      : pageGeometry(parse((page.boxes ?? { svg: page.svg, fingerings: [] }).svg), page.boxes?.fingerings ?? []);
+    const pageResolution = pageNumber === 1 ? resolution : resolveCollisions(pageBaseGeometry);
+    const { moves, unmatched } = markingMoves(markings, pageResolution.shifts);
+    const missing = new Set(unmatched);
+    const applied = pageResolution.shifts.filter((shift) => !missing.has(shift));
+    const finalGeometry = unmatched.length
+      ? shiftedGeometry(pageBaseGeometry, new Map(applied.map((shift) => [shift.box, shift])))
+      : pageResolution.geometry;
+    if (pageNumber === 1) {firstPageGeometry = finalGeometry;}
+    unresolved.push(
+      ...unresolvedOf(finalGeometry).map(({ box, with: other, reason }) => ({
+        page: pageNumber,
+        targets: [box, ...(other?.movable ? [other] : [])].flatMap(markings.targetsOf),
+        box: rect(box),
+        classes: [box.class, ...(other ? [other.class] : [])],
+        reason,
+      })),
+      ...unmatched.map(({ box }) => ({
+        page: pageNumber, targets: [], box: rect(box), classes: [box.class], reason: "unmatched" as const,
+      })),
+    );
+    pages.push({ page: pageNumber, svg: page.svg, moves });
+  }
+  const final = partResult(part.ordinal, kept, given, trimOf(firstPageGeometry), maxPages);
   const warnings = unresolved.length
     ? [...final.warnings, { kind: "unresolved-collision" as const, count: unresolved.length }]
     : final.warnings;
@@ -182,7 +221,13 @@ async function resolvePart(
  * Sizes each part with the sizing search, then moves its markings out of collisions. Sizes the user
  * set by hand can be replaced by another run, so nothing is passed as fixed.
  */
-export const runSmartFormatting: RunSmartFormatting = async (session, parts, profile, { signal, onProgress, useProfile }) => {
+export const runSmartFormatting: RunSmartFormatting = async (
+  session,
+  parts,
+  profile,
+  { signal, onProgress, useProfile, minStaffSpaceMm, targetPages },
+) => {
+  const maxPages = targetPages === undefined || targetPages === 1 ? 1 : targetPages === "auto" ? Infinity : targetPages;
   const results: SmartFormattingPartResult[] = [];
   let drawing = profile;
   for (const [index, { part }] of parts.entries()) {
@@ -190,11 +235,13 @@ export const runSmartFormatting: RunSmartFormatting = async (session, parts, pro
     onProgress?.({ done: index, total: parts.length, part: part.name });
     await nextTask();
     signal.throwIfAborted();
-    const sizes = await searchSheetSizes(session, part, profile, { signal });
+    const sizes = await searchSheetSizes(session, part, profile, { signal, minStaffSpaceMm, targetPages });
     const given = spacingsFor(profile, part)[0];
-    const resolved = await resolvePart(session, part, drawing, sizes, given, { signal, useProfile });
+    const resolved = await resolvePart(session, part, drawing, sizes, given, {
+      signal, useProfile, minStaffSpaceMm, targetPages,
+    });
     if (resolved) {drawing = resolved.profile;}
-    results.push(resolved?.result ?? partResult(part.ordinal, sizes, given));
+    results.push(resolved?.result ?? partResult(part.ordinal, sizes, given, sizes.trim, maxPages));
   }
   return { version: SMART_FORMATTING_VERSION, parts: results };
 };

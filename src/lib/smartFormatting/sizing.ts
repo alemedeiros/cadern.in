@@ -3,7 +3,14 @@
 // makes small fingerings noticeably larger. Pure: the layouts come from an injected `fit`, so the
 // decisions are tested without the engine (sheetSizes.ts wires it to the renderer).
 import type { TrimSide } from "./types";
-import { SHEET_UNITS, SIZING_CONSTANTS, type SizingConstants } from "./sizingConstants";
+import {
+  DEFAULT_MIN_STAFF_SPACE_MM,
+  DEFAULT_TARGET_PAGES,
+  SHEET_UNITS,
+  SIZING_CONSTANTS,
+  type SizingConstants,
+  type TargetPages,
+} from "./sizingConstants";
 
 /** What one layout of the part gave. */
 export type FitOutcome = {
@@ -17,12 +24,12 @@ export type FitOutcome = {
 };
 
 /**
- * One page, nothing cut off at the top or bottom, and on the left or right only markings that can
- * be moved back in (044).
+ * Within `maxPages` (default 1), nothing cut off at the top or bottom, and on the left or right
+ * only markings that can be moved back in (044).
  */
-export function fits(outcome: FitOutcome): boolean {
+export function fits(outcome: FitOutcome, maxPages = 1): boolean {
   const { pages, trim, sidesMovable } = outcome;
-  return pages === 1 && trim.top === 0 && trim.bottom === 0 && (sidesMovable || (trim.left === 0 && trim.right === 0));
+  return pages >= 1 && pages <= maxPages && trim.top === 0 && trim.bottom === 0 && (sidesMovable || (trim.left === 0 && trim.right === 0));
 }
 
 export type SizingWarning = "STAFF_REDUCED_FOR_FINGERINGS" | "SHEET_SPACING_TIGHTENED" | `TRIMMED_${Uppercase<TrimSide>}`;
@@ -53,6 +60,10 @@ export type SizingInput<Spacing> = {
   spacings: readonly [Spacing, ...Spacing[]];
   /** Sizes the search keeps instead of choosing: their stage is skipped. */
   fixed?: { staffSpaceMm?: number; fingeringScale?: number };
+  /** Minimum allowed staff space in mm (default 1.0 mm). */
+  minStaffSpaceMm?: number;
+  /** Page budget: 1 (default), 2, or "auto" (smallest feasible page count >= minStaffSpaceMm). */
+  targetPages?: TargetPages;
   constants?: SizingConstants;
   /** Checked before every layout. */
   signal?: AbortSignal;
@@ -80,15 +91,19 @@ export function fingeringScales(constants: SizingConstants = SIZING_CONSTANTS): 
  * system a little past the right edge at the smallest staffs), so the smallest staff only has to
  * take one page for the search to go on.
  */
-async function largestUnit(units: readonly number[], outcomeAt: (unit: number) => Promise<FitOutcome>): Promise<number | null | "pages"> {
+async function largestUnit(
+  units: readonly number[],
+  outcomeAt: (unit: number) => Promise<FitOutcome>,
+  maxPages = 1,
+): Promise<number | null | "pages"> {
   const last = units.length - 1;
-  if ((await outcomeAt(units[last])).pages > 1) {return "pages";}
+  if ((await outcomeAt(units[last])).pages > maxPages) {return "pages";}
   let low = 0, high = last; // the largest that may fit
   while (low < high) {
     const middle = (low + high) >> 1;
-    if (fits(await outcomeAt(units[middle]))) {high = middle;} else {low = middle + 1;}
+    if (fits(await outcomeAt(units[middle]), maxPages)) {high = middle;} else {low = middle + 1;}
   }
-  return fits(await outcomeAt(units[high])) ? high : null;
+  return fits(await outcomeAt(units[high]), maxPages) ? high : null;
 }
 
 /** Index of the largest scale (smallest first) that fits, given that scales[from] does. */
@@ -114,8 +129,13 @@ async function largestScale(scales: readonly number[], from: number, fitsAt: (sc
 export async function searchSizes<Spacing>(input: SizingInput<Spacing>): Promise<SizingResult<Spacing>> {
   const constants = input.constants ?? SIZING_CONSTANTS;
   const { fixed = {}, signal } = input;
+  const minStaffSpaceMm = input.minStaffSpaceMm ?? DEFAULT_MIN_STAFF_SPACE_MM;
+  const targetPages = input.targetPages ?? DEFAULT_TARGET_PAGES;
   const fixedUnit = fixed.staffSpaceMm === undefined ? undefined : fixed.staffSpaceMm * 5;
-  const units = fixedUnit === undefined ? SHEET_UNITS : [fixedUnit];
+  const eligibleUnits = SHEET_UNITS.filter((candidate) => staffMm(candidate) >= minStaffSpaceMm - 1e-9);
+  const units = fixedUnit === undefined
+    ? (eligibleUnits.length > 0 ? eligibleUnits : [SHEET_UNITS[0]])
+    : [fixedUnit];
   const scales = fixed.fingeringScale === undefined ? fingeringScales(constants) : [fixed.fingeringScale];
 
   const outcomes = new Map<string, FitOutcome>();
@@ -130,10 +150,11 @@ export async function searchSizes<Spacing>(input: SizingInput<Spacing>): Promise
     return outcome;
   };
   const result = async (
-    unit: number, scale: number, spacing: number, stage: SizingResult<Spacing>["stage"], extra: Partial<SizingResult<Spacing>> = {},
+    unit: number, scale: number, spacing: number, stage: SizingResult<Spacing>["stage"],
+    maxPages = 1, extra: Partial<SizingResult<Spacing>> = {},
   ): Promise<SizingResult<Spacing>> => {
     const outcome = await layout(unit, scale, spacing);
-    const fit = fits(outcome);
+    const fit = fits(outcome, maxPages);
     const warnings: SizingWarning[] = [];
     if (extra.reducedFromMm !== undefined) {warnings.push("STAFF_REDUCED_FOR_FINGERINGS");}
     if (spacing > 0) {warnings.push("SHEET_SPACING_TIGHTENED");}
@@ -149,37 +170,66 @@ export async function searchSizes<Spacing>(input: SizingInput<Spacing>): Promise
   // A. The largest staff that fits with the smallest fingerings; a tighter spacing only when the
   // part takes more than one page at every staff size (as the renderer does).
   const smallest = scales[0];
+  let maxPages = 1;
   let found: number | null | "pages" = "pages", spacing = 0;
   for (; spacing < input.spacings.length; spacing++) {
     const at = spacing;
-    found = await largestUnit(units, (unit) => layout(unit, smallest, at));
+    found = await largestUnit(units, (unit) => layout(unit, smallest, at), 1);
     if (found !== "pages") {break;}
+  }
+  if (found === "pages" && targetPages !== 1) {
+    if (targetPages === 2) {
+      maxPages = 2;
+      for (let at = 0; at < input.spacings.length; at++) {
+        const candidate = await largestUnit(units, (unit) => layout(unit, smallest, at), 2);
+        if (candidate !== "pages") {
+          found = candidate;
+          spacing = at;
+          break;
+        }
+      }
+    } else {
+      let bestPages = Infinity;
+      let bestSpacing = 0;
+      for (let at = 0; at < input.spacings.length; at++) {
+        const smallestOutcome = await layout(units[units.length - 1], smallest, at);
+        if (smallestOutcome.pages < bestPages) {
+          bestPages = smallestOutcome.pages;
+          bestSpacing = at;
+        }
+        if (bestPages <= 2) {break;}
+      }
+      maxPages = Number.isFinite(bestPages) ? Math.max(2, bestPages) : 2;
+      spacing = bestSpacing;
+      found = await largestUnit(units, (unit) => layout(unit, smallest, bestSpacing), maxPages);
+    }
   }
   if (found === null || found === "pages") {
     // Nothing fits: the best attempt, as the renderer draws it (smallest staff, the part's spacing).
-    return result(units[units.length - 1], smallest, 0, "A");
+    return result(units[units.length - 1], smallest, 0, "A", maxPages);
   }
   const unit = units[found];
   const atStaff = await layout(unit, smallest, spacing);
-  if (!atStaff.fingered || scales.length === 1) {return result(unit, smallest, spacing, "A");}
+  if (!atStaff.fingered || scales.length === 1) {return result(unit, smallest, spacing, "A", maxPages);}
 
   // B. The largest fingerings at that staff.
-  const best = scales[await largestScale(scales, 0, async (scale) => fits(await layout(unit, scale, spacing)))];
+  const best = scales[await largestScale(scales, 0, async (scale) => fits(await layout(unit, scale, spacing), maxPages))];
   const bestMm = fingerMm(best, staffMm(unit), constants);
 
   // C. A smaller staff, when small fingerings grow enough with it.
+  const effectiveMinMm = Math.max(constants.staffMinMm, minStaffSpaceMm);
   if (fixedUnit === undefined && bestMm < constants.fingerComfortMm) {
     for (let k = 1; k <= constants.tradeOffSteps && found + k < units.length; k++) {
       const smaller = units[found + k];
-      if (staffMm(smaller) < constants.staffMinMm) {break;}
+      if (staffMm(smaller) < effectiveMinMm - 1e-9) {break;}
       // The smallest scale that would grow the fingerings enough at this staff: when it does not
       // fit, no larger one does.
       const needed = scales.findIndex((scale) => fingerMm(scale, staffMm(smaller), constants) - bestMm >= constants.gainMinMm - 1e-9);
       if (needed < 0) {continue;}
-      if (!fits(await layout(smaller, scales[needed], spacing))) {continue;}
-      const scale = scales[await largestScale(scales, needed, async (candidate) => fits(await layout(smaller, candidate, spacing)))];
-      return result(smaller, scale, spacing, "C", { reducedFromMm: staffMm(unit) });
+      if (!fits(await layout(smaller, scales[needed], spacing), maxPages)) {continue;}
+      const scale = scales[await largestScale(scales, needed, async (candidate) => fits(await layout(smaller, candidate, spacing), maxPages))];
+      return result(smaller, scale, spacing, "C", maxPages, { reducedFromMm: staffMm(unit) });
     }
   }
-  return result(unit, best, spacing, "B");
+  return result(unit, best, spacing, "B", maxPages);
 }

@@ -34,6 +34,12 @@ export const SIZING_CONSTANTS: SizingConstants = Object.freeze({
   placeholder: PLACEHOLDERS.some((name) => name.startsWith("sizing.")),
 });
 
+export const DEFAULT_MIN_STAFF_SPACE_MM = 1;
+
+export type TargetPages = 1 | 2 | "auto";
+
+export const DEFAULT_TARGET_PAGES: TargetPages = 1;
+
 /**
  * Staff sizes the search tries, largest first: Verovio `unit` (half a staff space, in tenths of a
  * mm), 3.0 mm to 1.0 mm of staff space in steps of 0.05 mm. Mirrors the renderer's SHEET_UNITS

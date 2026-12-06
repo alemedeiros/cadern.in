@@ -212,4 +212,36 @@ describe("searchSizes", () => {
     await expect(run).rejects.toThrow();
     expect(layouts).toBe(3);
   });
+
+  it("preserves 1.0 mm floor and 1-page target by default", async () => {
+    const { calls, fit } = model((staff) => staff <= 1.15, false);
+    const result = await search(fit);
+    expect(result).toMatchObject({ staffSpaceMm: 1.15, fingeringScale: null, fits: true, pages: 1 });
+    expect(calls[0].staff).toBe(1);
+  });
+
+  it("breaks to 2 pages instead of shrinking below minStaffSpaceMm when targetPages is auto", async () => {
+    const calls: Call[] = [];
+    const fit = (unit: number, scale: number, spacing: string): Promise<FitOutcome> => {
+      const staff = staffMm(unit);
+      calls.push({ staff, scale, spacing });
+      // Only fits on 1 page at <= 1.2 mm (below 1.36 mm floor), fits on 2 pages up to 1.65 mm.
+      const pages = staff <= 1.2 ? 1 : staff <= 1.65 ? 2 : 3;
+      return Promise.resolve({ pages, trim: NO_TRIM, sidesMovable: true, fingered: false });
+    };
+    const result = await search(fit, { minStaffSpaceMm: 1.36, targetPages: "auto" });
+    expect(result).toMatchObject({ staffSpaceMm: 1.65, fingeringScale: null, fits: true, pages: 2, stage: "A" });
+    expect(calls.every((call) => call.staff >= 1.36)).toBe(true);
+  });
+
+  it("maximizes staff within the smallest feasible page count when targetPages is auto", async () => {
+    const fit = (unit: number): Promise<FitOutcome> => {
+      const staff = staffMm(unit);
+      // Even at 1.4 mm it needs 3 pages; up to 1.7 mm fits in 3 pages; > 1.7 mm needs 4 pages.
+      const pages = staff <= 1.7 ? 3 : 4;
+      return Promise.resolve({ pages, trim: NO_TRIM, sidesMovable: true, fingered: false });
+    };
+    const result = await search(fit, { minStaffSpaceMm: 1.36, targetPages: "auto" });
+    expect(result).toMatchObject({ staffSpaceMm: 1.7, fits: true, pages: 3, stage: "A" });
+  });
 });

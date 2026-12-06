@@ -32,7 +32,11 @@ function fakeSession(boxed = EMPTY_PAGE) {
       ...(fits ? { page: { svg: boxed, fingerings: [] } } : {}) });
   });
   const getPages = vi.fn(() => Promise.resolve({ revision: 3, pageCount: 1 }));
-  const renderPage = vi.fn(() => Promise.resolve({ svg: boxed === EMPTY_PAGE ? EMPTY_PAGE : UPLOAD_PAGE }));
+  const renderPage = vi.fn((_view?: unknown, _pageNumber?: number) =>
+    Promise.resolve<{ svg: string; boxes?: { svg: string; fingerings: Array<{ id: string; dy: number; scale: number; clampedBy: number }> } }>({
+      svg: boxed === EMPTY_PAGE ? EMPTY_PAGE : UPLOAD_PAGE,
+    }),
+  );
   const session = { measureSheet, getPages, renderPage } as unknown as ScoreSession;
   return { session, layouts, measureSheet, getPages, renderPage };
 }
@@ -125,6 +129,48 @@ describe("runSmartFormatting", () => {
     });
     expect(renderPage).toHaveBeenCalledTimes(1);
     expect(renderPage).toHaveBeenCalledWith({ kind: "part", partId: "p2" }, 1, { expectedRevision: 3 });
+  });
+
+  it("resolves collisions on pages > 1 when targetPages allows multipage", async () => {
+    const PAGE2_COLLIDING = COLLIDING_PAGE.replace('id="t1"', 'id="t2"');
+    const PAGE2_UPLOAD = UPLOAD_PAGE.replace('id="t1"', 'id="t2"');
+    const { session, measureSheet, getPages, renderPage } = fakeSession(COLLIDING_PAGE);
+    measureSheet.mockImplementation((_, layout, measureOptions) =>
+      Promise.resolve({
+        pageCount: 2,
+        staffSpaceMm: layout.staffSpaceMm!,
+        fingeringScale: layout.fingeringScale!,
+        fingered: false,
+        ...(layout.staffSpaceMm! <= 1.8 || measureOptions?.includeFirstPageOnOverflow
+          ? { page: { svg: COLLIDING_PAGE, fingerings: [] } }
+          : {}),
+      }));
+    getPages.mockResolvedValue({ revision: 5, pageCount: 2 });
+    renderPage.mockImplementation((_view?: unknown, pageNumber?: number) =>
+      Promise.resolve(
+        pageNumber === 1
+          ? { svg: UPLOAD_PAGE }
+          : { svg: PAGE2_UPLOAD, boxes: { svg: PAGE2_COLLIDING, fingerings: [] } },
+      ));
+
+    const result = await runSmartFormatting(
+      session,
+      [part(2, "Tuba")],
+      DEFAULT_FORMATTING_PROFILE,
+      { ...options(new AbortController().signal), minStaffSpaceMm: 1.36, targetPages: "auto" },
+    );
+
+    expect(renderPage).toHaveBeenCalledTimes(2);
+    expect(renderPage).toHaveBeenNthCalledWith(1, { kind: "part", partId: "p2" }, 1, { expectedRevision: 5 });
+    expect(renderPage).toHaveBeenNthCalledWith(2, { kind: "part", partId: "p2" }, 2, { expectedRevision: 5 });
+    expect(result.parts[0].pages).toHaveLength(2);
+    expect(result.parts[0].pages[0]).toMatchObject({ page: 1, svg: UPLOAD_PAGE, moves: [UPWARD_MOVE] });
+    expect(result.parts[0].pages[1]).toMatchObject({
+      page: 2,
+      svg: PAGE2_UPLOAD,
+      moves: [{ id: "t2", x: 0, y: expect.any(Number) as number }],
+    });
+    expect(result.parts[0].warnings).toEqual([]);
   });
 
   it("stops between layouts when aborted", async () => {

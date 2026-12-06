@@ -5,7 +5,7 @@ import type { Part, ScoreSession, SheetMeasure } from "../browserScore/types";
 import { resolvePartFormatting } from "../scoreRender/profile";
 import { pageGeometry, trimOf } from "./geometry";
 import { searchSizes, staffMm, type FitOutcome, type SizingResult } from "./sizing";
-import { TIGHTER_SPACING, type SizingConstants } from "./sizingConstants";
+import { TIGHTER_SPACING, type SizingConstants, type TargetPages } from "./sizingConstants";
 
 export type SheetSpacing = { spacingLinear: number; spacingNonLinear: number };
 
@@ -40,6 +40,10 @@ export type SearchSheetSizesOptions = {
   signal: AbortSignal;
   /** Sizes to keep instead of choosing them. */
   fixed?: { staffSpaceMm?: number; fingeringScale?: number };
+  /** Minimum allowed staff space in mm (default 1.0 mm). */
+  minStaffSpaceMm?: number;
+  /** Page budget: 1 (default), 2, or "auto" (smallest feasible page count >= minStaffSpaceMm). */
+  targetPages?: TargetPages;
   constants?: SizingConstants;
   parse?: ParseSvg;
 };
@@ -60,6 +64,8 @@ export function searchSheetSizes(
   return searchSizes<SheetSpacing>({
     spacings: spacingsFor(profile, part),
     fixed: options.fixed,
+    minStaffSpaceMm: options.minStaffSpaceMm,
+    targetPages: options.targetPages,
     constants: options.constants,
     signal,
     fit: async (unit, fingeringScale, spacing) =>

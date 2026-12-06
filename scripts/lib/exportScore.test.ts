@@ -143,6 +143,81 @@ describe("exportScore", () => {
       fs.rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  it("applies pocketStyle and minSpatium only when opted in", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "export-style-hook-test-"));
+    const partZip = new AdmZip();
+    partZip.addFile(
+      "META-INF/container.xml",
+      Buffer.from(
+        '<?xml version="1.0" encoding="UTF-8"?><container><rootfiles><rootfile full-path="part.mscx"/></rootfiles></container>',
+        "utf8",
+      ),
+    );
+    partZip.addFile(
+      "part.mscx",
+      Buffer.from(
+        `<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.20">
+  <Score>
+    <Style><spatium>1.75</spatium><showFooter>1</showFooter></Style>
+  </Score>
+</museScore>`,
+        "utf8",
+      ),
+    );
+    const partBase64 = partZip.toBuffer().toString("base64");
+    const stagedPartXml: string[] = [];
+
+    vi.mocked(execFileSync).mockImplementation(((_command: string, args: string[]) => {
+      if (args.includes("--score-parts")) {
+        return JSON.stringify({ parts: ["Trumpet"], partsBin: [partBase64] });
+      }
+      const jobs = JSON.parse(fs.readFileSync(args[2], "utf8")) as Array<{
+        in: string;
+        out: string | string[];
+      }>;
+      for (const job of jobs) {
+        if (path.basename(job.in).startsWith("part-")) {
+          stagedPartXml.push(readScoreXml(new AdmZip(job.in)).xml);
+        }
+        for (const output of [job.out].flat()) {
+          fs.writeFileSync(output, "generated asset");
+        }
+      }
+      return Buffer.alloc(0);
+    }) as typeof execFileSync);
+
+    try {
+      const baseOptions = {
+        mscorePath: "mscore",
+        msczPath: "test-scores/all-instruments.mscz",
+        title: "Teste Style Hook",
+        selectedParts: [
+          { id: "1", name: "Trumpet", scoreIndex: 0, instrument: "trompete" as const },
+        ],
+        metadata: { title: "Teste Style Hook", composer: "", arranger: "", previousSource: "", poet: "" },
+        destinationDirectory: directory,
+        overwrite: true,
+      };
+
+      exportScoreFolder(baseOptions);
+      expect(stagedPartXml[0]).toContain("<spatium>1.75</spatium>");
+      expect(stagedPartXml[0]).toContain("<showFooter>1</showFooter>");
+
+      exportScoreFolder({ ...baseOptions, pocketStyle: true, minSpatium: 2.38 });
+      expect(stagedPartXml[1]).toContain("<spatium>2.38</spatium>");
+      expect(stagedPartXml[1]).toContain("<showFooter>0</showFooter>");
+      expect(stagedPartXml[1]).toContain("<measureSpacing>1.45</measureSpacing>");
+
+      // Does not shrink an existing spatium that already exceeds minSpatium.
+      exportScoreFolder({ ...baseOptions, minSpatium: 1.5 });
+      expect(stagedPartXml[2]).toContain("<spatium>1.75</spatium>");
+    } finally {
+      vi.mocked(execFileSync).mockReset();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("collectPartFiles", () => {

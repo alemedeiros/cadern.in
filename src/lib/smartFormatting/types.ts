@@ -5,6 +5,7 @@ import type { FormattingProfile } from "../../../types/formattingProfile";
 import type { Instrument } from "../../../types/instrument";
 import type { Part, ScoreSession } from "../browserScore/types";
 import type { MarkingMove, MarkingTarget } from "../scoreRender/collisionSvg";
+import type { TargetPages } from "./sizingConstants";
 
 /** A part to adjust, filed under the instrument the user chose for it. */
 export type SmartFormattingTarget = {
@@ -31,6 +32,10 @@ export type SmartFormattingOptions = {
    * collision step (044) does, to draw the upload-ready page its moves apply to.
    */
   useProfile: (profile: FormattingProfile) => void;
+  /** Minimum allowed staff space in mm (default 1.0 mm). */
+  minStaffSpaceMm?: number;
+  /** Page budget: 1 (default), 2, or "auto" (smallest feasible page count >= minStaffSpaceMm). */
+  targetPages?: TargetPages;
 };
 
 export type TrimSide = "top" | "bottom" | "left" | "right";
