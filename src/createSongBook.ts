@@ -2,6 +2,11 @@ import { partInstrumentLabel } from "./lib/preferredInstrument";
 import { safeFilename } from "./lib/partFiles";
 import SVGtoPDF from "svg-to-pdfkit";
 import { loadTextFonts, pdfFontName, textFontCallback } from "./lib/sharedFonts";
+import {
+  COMPACT_SONGBOOK_FIT_AREA,
+  SONGBOOK_FIT_AREA,
+  type SongbookTheme,
+} from "../types/formattingProfile";
 import { partsFor, type Instrument } from "../types/instrument";
 import type { ScoreViewModel, PartViewModel } from "../types/viewModels";
 import { Section } from "./lib/pdfGeneration";
@@ -34,6 +39,7 @@ export interface CreateSongBookOptions {
   carnivalMode: boolean;
   antiAssedioPages: boolean;
   debugBoundingBoxes?: boolean;
+  theme?: SongbookTheme;
 }
 
 const fitText = (
@@ -213,17 +219,26 @@ const download = (doc: PDFKit.PDFDocument, fileName: string): Promise<void> =>
     doc.end();
   });
 
-const drawSvg = async (doc: PDFKit.PDFDocument, url: string, page: number): Promise<void> => {
+const drawSvg = async (
+  doc: PDFKit.PDFDocument,
+  url: string,
+  page: number,
+  theme: SongbookTheme = "classic",
+): Promise<void> => {
   try {
     const resp = await fetch(url);
     const svg = await resp.text();
     doc.switchToPage(page);
-    // Saved part SVGs can run to the right edge of their viewport.
-    const width = (17.17 - 0.15) * cm2pt;
-    const height = 9.82 * cm2pt;
-    SVGtoPDF(doc, svg, 0.44 * cm2pt, 2.55 * cm2pt, {
-      width: width,
-      height: height,
+    const isCompact = theme === "compact";
+    const fitArea = isCompact ? COMPACT_SONGBOOK_FIT_AREA : SONGBOOK_FIT_AREA;
+    // Saved part SVGs in classic mode can run to the right edge of their viewport.
+    const width = ((fitArea.widthMm / 10) - (isCompact ? 0 : 0.15)) * cm2pt;
+    const height = (fitArea.heightMm / 10) * cm2pt;
+    const x = (isCompact ? 0.4 : 0.44) * cm2pt;
+    const y = (isCompact ? 1.5 : 2.55) * cm2pt;
+    SVGtoPDF(doc, svg, x, y, {
+      width,
+      height,
       preserveAspectRatio: "xMinYMin meet",
       fontCallback: textFontCallback(sharedFonts.get(doc) ?? new Set()),
     });
@@ -403,6 +418,80 @@ async function downloadArrangements(entries: readonly ArrangementPdfEntry[], tit
 }
 
 
+const drawCompactSongPageChrome = (
+  doc: PDFKit.PDFDocument,
+  displayTitle: string,
+  displayNumber: string,
+  instrument: Instrument,
+  svgPageIdx: number,
+  totalSvgPages: number,
+  debugBoundingBoxes: boolean,
+) => {
+  const leftX = 0.4 * cm2pt;
+  const contentWidth = (COMPACT_SONGBOOK_FIT_AREA.widthMm / 10) * cm2pt;
+  const headerY = 0.5 * cm2pt;
+  const pillHeight = 0.65 * cm2pt;
+  const pillFontSize = 11;
+  const pillPaddingX = 0.25 * cm2pt;
+
+  doc.font("Roboto-Bold").fontSize(pillFontSize);
+  const numberWidth = doc.widthOfString(displayNumber);
+  const pillWidth = Math.max(numberWidth + 2 * pillPaddingX, 0.9 * cm2pt);
+  const pillX = leftX + contentWidth - pillWidth;
+  const pillTextY = headerY + (pillHeight - doc.currentLineHeight()) / 2;
+
+  doc.save().roundedRect(pillX, headerY, pillWidth, pillHeight, pillHeight / 2).fill("black").restore();
+  debugRect(doc, pillX, headerY, pillWidth, pillHeight, "blue", debugBoundingBoxes);
+  doc
+    .font("Roboto-Bold")
+    .fontSize(pillFontSize)
+    .fillColor("white")
+    .text(displayNumber, pillX, pillTextY, {
+      width: pillWidth,
+      align: "center",
+      lineBreak: false,
+    });
+
+  const gap = 0.3 * cm2pt;
+  const availableTitleWidth = contentWidth - pillWidth - gap;
+  const titleFontSize = fitText(doc, displayTitle, "Roboto-Bold", 18, 10, availableTitleWidth);
+  doc.font("Roboto-Bold").fontSize(titleFontSize).fillColor("black");
+  const titleY = headerY + (pillHeight - doc.currentLineHeight()) / 2;
+  debugRect(
+    doc,
+    leftX,
+    titleY,
+    Math.min(doc.widthOfString(displayTitle), availableTitleWidth),
+    doc.currentLineHeight(),
+    "red",
+    debugBoundingBoxes,
+  );
+  doc.text(displayTitle, leftX, titleY, {
+    width: availableTitleWidth,
+    lineBreak: false,
+    ellipsis: true,
+  });
+
+  const footerY = 12.4 * cm2pt;
+  doc
+    .font("Roboto-Medium")
+    .fontSize(8.5)
+    .fillColor("black")
+    .text(instrument.toUpperCase(), leftX, footerY, { lineBreak: false });
+
+  if (totalSvgPages > 1) {
+    doc
+      .font("Roboto-Medium")
+      .fontSize(8.5)
+      .fillColor("black")
+      .text(`página ${svgPageIdx + 1}/${totalSvgPages}`, leftX, footerY, {
+        width: contentWidth,
+        align: "right",
+        lineBreak: false,
+      });
+  }
+};
+
 const addSongPage = async (
   doc: PDFKit.PDFDocument,
   score: ScoreViewModel,
@@ -417,6 +506,7 @@ const addSongPage = async (
     instrument,
     backSheetPageNumber,
     debugBoundingBoxes,
+    theme = "classic",
   }: CreateSongBookOptions,
 ): Promise<[number, Promise<void>[]]> => {
   const initialPage = currentPage;
@@ -490,161 +580,173 @@ const addSongPage = async (
       (doc as any).addNamedDestination(destId);
     }
 
-    // Measure displayNumber width to calculate available title space
-    const numberFontSize = 1.2 * cm2pt;
-    doc.font("Roboto-Bold").fontSize(numberFontSize);
-    const numberWidth = doc.widthOfString(displayNumber);
-    const padding = 0.3 * cm2pt;
-    const totalWidth = 17.1 * cm2pt;
-    const titleX = 0.39 * cm2pt;
-    const titleY = 1.2 * cm2pt;
-    const availableTitleWidth = totalWidth - numberWidth - padding;
+    if (theme === "compact") {
+      drawCompactSongPageChrome(
+        doc,
+        displayTitle,
+        displayNumber,
+        instrument,
+        svgPageIdx,
+        totalSvgPages,
+        !!debugBoundingBoxes,
+      );
+    } else {
+      // Measure displayNumber width to calculate available title space
+      const numberFontSize = 1.2 * cm2pt;
+      doc.font("Roboto-Bold").fontSize(numberFontSize);
+      const numberWidth = doc.widthOfString(displayNumber);
+      const padding = 0.3 * cm2pt;
+      const totalWidth = 17.1 * cm2pt;
+      const titleX = 0.39 * cm2pt;
+      const titleY = 1.2 * cm2pt;
+      const availableTitleWidth = totalWidth - numberWidth - padding;
 
-    // Fit title to available space
-    const titleFontSize = fitText(
-      doc,
-      displayTitle,
-      "Roboto-Bold",
-      22,
-      12,
-      availableTitleWidth,
-    );
-    doc.font("Roboto-Bold").fontSize(titleFontSize);
-    const titleWidth = doc.widthOfString(displayTitle);
-    const titleHeight = doc.currentLineHeight();
-    debugRect(
-      doc,
-      titleX,
-      titleY,
-      titleWidth,
-      titleHeight,
-      "red",
-      !!debugBoundingBoxes,
-    );
-
-    doc.text(displayTitle, titleX, titleY, {}); // Título
-
-    // Debug rect for number
-    const numberX = 0.44 * cm2pt + totalWidth - numberWidth;
-    const numberY = 0.93 * cm2pt;
-    doc.font("Roboto-Bold").fontSize(numberFontSize);
-    const numberHeight = doc.currentLineHeight();
-    debugRect(
-      doc,
-      numberX,
-      numberY,
-      numberWidth,
-      numberHeight,
-      "blue",
-      !!debugBoundingBoxes,
-    );
-
-    doc.fontSize(numberFontSize).text(displayNumber, 0.44 * cm2pt, numberY, {
-      align: "right",
-      width: totalWidth,
-    }); // Número topo página
-
-    doc
-      .rect(0.44 * cm2pt, 2.14 * cm2pt, 17.17 * cm2pt, 0.41 * cm2pt)
-      .fillAndStroke(); // Retângulo do trecho da letra
-
-    // Composer takes max 30% of line, sub takes remaining 70%
-    const subComposerY = 2.21 * cm2pt;
-    const subX = 0.5 * cm2pt;
-    const subPadding = 0.3 * cm2pt;
-    const maxComposerWidth = totalWidth * 0.3;
-    const availableSubWidth =
-      totalWidth * 0.7 - subPadding - (subX - 0.44 * cm2pt);
-
-    // Fit composer to max 30%
-    const composerText = score.composer.toUpperCase();
-    const composerFontSize = fitText(
-      doc,
-      composerText,
-      "Roboto-Bold",
-      9,
-      6,
-      maxComposerWidth,
-    );
-    doc.font("Roboto-Bold").fontSize(composerFontSize);
-    const composerWidth = doc.widthOfString(composerText);
-    const composerHeight = doc.currentLineHeight();
-
-    // Fit sub to available space
-    const subText = score.sub.toUpperCase();
-    const subFontSize = fitText(
-      doc,
-      subText,
-      "Roboto-Bold",
-      9,
-      6,
-      availableSubWidth,
-    );
-    doc.font("Roboto-Bold").fontSize(subFontSize);
-    const subWidth = doc.widthOfString(subText);
-    const subHeight = doc.currentLineHeight();
-    debugRect(
-      doc,
-      subX,
-      subComposerY,
-      subWidth,
-      subHeight,
-      "green",
-      !!debugBoundingBoxes,
-    );
-
-    doc.fillColor("white").text(subText, subX, subComposerY); // Trecho da letra
-
-    // Debug rect for composer
-    doc.font("Roboto-Bold").fontSize(composerFontSize);
-    const composerX = 0.44 * cm2pt + totalWidth - composerWidth;
-    debugRect(
-      doc,
-      composerX,
-      subComposerY,
-      composerWidth,
-      composerHeight,
-      "purple",
-      !!debugBoundingBoxes,
-    );
-
-    doc.text(composerText, 0.44 * cm2pt, subComposerY, {
-      align: "right",
-      width: totalWidth,
-    }); // Compositor
-
-    doc.rect(0.44 * cm2pt, 2.55 * cm2pt, 17.17 * cm2pt, 9.82 * cm2pt).stroke(); // Retângulo da partitura
-    doc
-      .fontSize(9)
-      .fillColor("black")
-      .text(instrument.toUpperCase(), 0.44 * cm2pt, 12.5 * cm2pt); // Nome do instrumento
-
-    // Centro do rodapé: "$título: $parte · página ($páginaAtual/$totalPáginas)"
-    const bottomCenterLabel = isMultiPage
-      ? `${displayTitle} · página (${svgPageIdx + 1}/${totalSvgPages})`
-      : displayTitle;
-    doc
-      .font("Roboto-Medium")
-      .fontSize(9)
-      .text(bottomCenterLabel, 0, 12.5 * cm2pt, {
-        align: "center",
-      });
-
-    // Direita do rodapé: "$estilo  $índiceMúsica.$índiceParte"
-    doc
-      .fontSize(9)
-      .text(
-        `${sectionTitle.toUpperCase()}   ${displayNumber}`,
-        0.44 * cm2pt,
-        12.5 * cm2pt,
-        {
-          align: "right",
-          width: 17.1 * cm2pt,
-        },
+      // Fit title to available space
+      const titleFontSize = fitText(
+        doc,
+        displayTitle,
+        "Roboto-Bold",
+        22,
+        12,
+        availableTitleWidth,
+      );
+      doc.font("Roboto-Bold").fontSize(titleFontSize);
+      const titleWidth = doc.widthOfString(displayTitle);
+      const titleHeight = doc.currentLineHeight();
+      debugRect(
+        doc,
+        titleX,
+        titleY,
+        titleWidth,
+        titleHeight,
+        "red",
+        !!debugBoundingBoxes,
       );
 
+      doc.text(displayTitle, titleX, titleY, {}); // Título
+
+      // Debug rect for number
+      const numberX = 0.44 * cm2pt + totalWidth - numberWidth;
+      const numberY = 0.93 * cm2pt;
+      doc.font("Roboto-Bold").fontSize(numberFontSize);
+      const numberHeight = doc.currentLineHeight();
+      debugRect(
+        doc,
+        numberX,
+        numberY,
+        numberWidth,
+        numberHeight,
+        "blue",
+        !!debugBoundingBoxes,
+      );
+
+      doc.fontSize(numberFontSize).text(displayNumber, 0.44 * cm2pt, numberY, {
+        align: "right",
+        width: totalWidth,
+      }); // Número topo página
+
+      doc
+        .rect(0.44 * cm2pt, 2.14 * cm2pt, 17.17 * cm2pt, 0.41 * cm2pt)
+        .fillAndStroke(); // Retângulo do trecho da letra
+
+      // Composer takes max 30% of line, sub takes remaining 70%
+      const subComposerY = 2.21 * cm2pt;
+      const subX = 0.5 * cm2pt;
+      const subPadding = 0.3 * cm2pt;
+      const maxComposerWidth = totalWidth * 0.3;
+      const availableSubWidth =
+        totalWidth * 0.7 - subPadding - (subX - 0.44 * cm2pt);
+
+      // Fit composer to max 30%
+      const composerText = score.composer.toUpperCase();
+      const composerFontSize = fitText(
+        doc,
+        composerText,
+        "Roboto-Bold",
+        9,
+        6,
+        maxComposerWidth,
+      );
+      doc.font("Roboto-Bold").fontSize(composerFontSize);
+      const composerWidth = doc.widthOfString(composerText);
+      const composerHeight = doc.currentLineHeight();
+
+      // Fit sub to available space
+      const subText = score.sub.toUpperCase();
+      const subFontSize = fitText(
+        doc,
+        subText,
+        "Roboto-Bold",
+        9,
+        6,
+        availableSubWidth,
+      );
+      doc.font("Roboto-Bold").fontSize(subFontSize);
+      const subWidth = doc.widthOfString(subText);
+      const subHeight = doc.currentLineHeight();
+      debugRect(
+        doc,
+        subX,
+        subComposerY,
+        subWidth,
+        subHeight,
+        "green",
+        !!debugBoundingBoxes,
+      );
+
+      doc.fillColor("white").text(subText, subX, subComposerY); // Trecho da letra
+
+      // Debug rect for composer
+      doc.font("Roboto-Bold").fontSize(composerFontSize);
+      const composerX = 0.44 * cm2pt + totalWidth - composerWidth;
+      debugRect(
+        doc,
+        composerX,
+        subComposerY,
+        composerWidth,
+        composerHeight,
+        "purple",
+        !!debugBoundingBoxes,
+      );
+
+      doc.text(composerText, 0.44 * cm2pt, subComposerY, {
+        align: "right",
+        width: totalWidth,
+      }); // Compositor
+
+      doc.rect(0.44 * cm2pt, 2.55 * cm2pt, 17.17 * cm2pt, 9.82 * cm2pt).stroke(); // Retângulo da partitura
+      doc
+        .fontSize(9)
+        .fillColor("black")
+        .text(instrument.toUpperCase(), 0.44 * cm2pt, 12.5 * cm2pt); // Nome do instrumento
+
+      // Centro do rodapé: "$título: $parte · página ($páginaAtual/$totalPáginas)"
+      const bottomCenterLabel = isMultiPage
+        ? `${displayTitle} · página (${svgPageIdx + 1}/${totalSvgPages})`
+        : displayTitle;
+      doc
+        .font("Roboto-Medium")
+        .fontSize(9)
+        .text(bottomCenterLabel, 0, 12.5 * cm2pt, {
+          align: "center",
+        });
+
+      // Direita do rodapé: "$estilo  $índiceMúsica.$índiceParte"
+      doc
+        .fontSize(9)
+        .text(
+          `${sectionTitle.toUpperCase()}   ${displayNumber}`,
+          0.44 * cm2pt,
+          12.5 * cm2pt,
+          {
+            align: "right",
+            width: 17.1 * cm2pt,
+          },
+        );
+    }
+
     promises.push(
-      drawSvg(doc, part.svg[svgPageIdx], currentPage),
+      drawSvg(doc, part.svg[svgPageIdx], currentPage, theme),
     );
   }
 

@@ -10,6 +10,12 @@ export const FORMATTING_PROFILE_VERSION = 1;
 /** The box createSongBook places each part in, in millimetres. */
 export const SONGBOOK_FIT_AREA = { widthMm: 171.7, heightMm: 98.2 } as const;
 
+/** Expanded box (+10.0% vertical room) used by the compact pocket songbook theme, in millimetres. */
+export const COMPACT_SONGBOOK_FIT_AREA = { widthMm: 172.0, heightMm: 108.0 } as const;
+
+/** Visual layout theme for pocket songbook PDFs. */
+export type SongbookTheme = "classic" | "compact";
+
 const zAuto = z.literal("auto");
 
 export const zFingering = z.object({
